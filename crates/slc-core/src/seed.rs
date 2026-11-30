@@ -31,7 +31,8 @@ const CORE_DOCS: [(&str, &[&str]); 4] = [
 /// v3: manifest synced with the code (tokens).
 /// v4: removed the byte-size output guard — the budget is token-only now.
 /// v6: manifest context model rewritten for the inverted layout.
-const SEED_VERSION: i64 = 6;
+/// v7: overflow resolves by compression — blocks are never dropped.
+const SEED_VERSION: i64 = 7;
 
 /// v1 documents no longer shipped in the bundle (legacy JSON seed).
 const LEGACY_V1_DOCS: [&str; 5] = [

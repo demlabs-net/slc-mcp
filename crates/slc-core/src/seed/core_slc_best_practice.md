@@ -66,7 +66,7 @@ Context is finite. Spend it wisely:
 1. **Active document** — always in context, most relevant
 2. **Focus items** — always in context, what matters now
 3. **Core docs** — always in context, system knowledge
-4. **Profiles** — drop when tight, re-add when needed
+4. **Profiles** — compressed first when tight, never dropped
 
 ### When to `update_context`
 

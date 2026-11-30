@@ -25,13 +25,16 @@ window, where a model keeps it best:
    closing the context.
 
 Compression on budget overflow:
-- Documents are NEVER truncated — only dropped whole or LLM-summarized.
+- Nothing is ever dropped and nothing is truncated by hand: every collected
+  block stays in the context, the reasoning LLM shrinks whole blocks to key
+  facts.
 - Overflow = the seat's TOKEN budget is exceeded.
-- Profiles drop first (user, then seat), then the closing core docs, then the
-  opening ones (behavior rules; the manifest survives longest).
-- If still over — LLM summarization of the remaining dependencies and the
-  active document.
-- Response includes `compressed: true` + `warning`.
+- Blocks compress least important first: user profile, seat profile, best
+  practices, methodology, dependencies farthest from the anchor, behavior
+  rules — the manifest and the active document compress last.
+- Passes target limit/2, then limit/4, then limit/8 per block until the total
+  fits. If compression is unavailable, the context goes out whole with
+  `compressed: true` + a warning.
 
 Budget: `X-SLC-Context-Token-Limit` per connection, `/limit N` per seat, or
 the `SLC_CONTEXT_LIMIT_TOKENS` fallback. Default: 100000 tokens.

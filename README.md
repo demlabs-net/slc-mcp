@@ -60,10 +60,12 @@ serialized through the engine.
   the opening core documents (manifest, behavior rules), the active document
   with the focus count and its `auto_load` dependencies, the closing core
   documents (methodology, best practices), then the user and seat profiles.
-  The general frame thus sits on both edges of the window. It is trimmed to
-  the token budget by dropping low-priority blocks first (profiles, then the
-  closing and the opening core documents) and, when needed, LLM-compressing
-  the rest — never by truncating documents by hand.
+  The general frame thus sits on both edges of the window. Budget overflow
+  never drops blocks: the reasoning LLM compresses whole blocks to key facts,
+  least important first (profiles, then the closing and the opening core
+  documents, then the dependencies; the active document last) — and if
+  compression is unavailable, the context goes out whole with a warning.
+  Documents are never truncated by hand.
 
 ---
 

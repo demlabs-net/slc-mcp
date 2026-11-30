@@ -2393,13 +2393,14 @@ When enough work has accumulated, or reflection is requested:
   `warning` when compression occurs. The effective budget comes from the
   `X-SLC-Context-Token-Limit` connection header, a seat-specific
   `/limit <tokens>` value, or the server fallback, in that order.
-- Documents are never cut at an arbitrary character boundary. When necessary,
-  whole lower-priority blocks are omitted first, while the active document and
-  focus items remain; remaining documents may then be summarized by the LLM
-  while preserving names, numbers, decisions, and key facts.
+- Documents are never cut at an arbitrary character boundary and blocks are
+  never dropped. When the budget overflows, the reasoning LLM compresses whole
+  blocks to key facts, least important first (profiles, then the closing and
+  opening core documents, then dependencies; the active document compresses
+  last) while preserving names, numbers, decisions, and key facts.
 - When `compressed` is true, follow the warning, keep responses economical,
-  save a checkpoint, and retrieve omitted documents explicitly through search
-  or activation if the task needs them.
+  save a checkpoint, and retrieve the compressed documents in full explicitly
+  through search or activation if the task needs them.
 
 ## Agent lifecycle integration
 
@@ -2501,7 +2502,6 @@ fn context_document_block(doc: &Document) -> Value {
 
 struct ContextDependencies {
     docs: Vec<Value>,
-    omitted: Vec<String>,
     included: std::collections::HashSet<String>,
     used_tokens: usize,
     traversal_limited: bool,
@@ -2511,12 +2511,10 @@ async fn context_dependencies(
     engine: &SlcEngine,
     seat_id: &str,
     active: &Document,
-    budget: usize,
 ) -> ContextDependencies {
     use std::collections::{HashSet, VecDeque};
     let mut result = ContextDependencies {
         docs: Vec::new(),
-        omitted: Vec::new(),
         included: HashSet::from([active.document_id.clone()]),
         used_tokens: 0,
         traversal_limited: false,
@@ -2555,16 +2553,12 @@ async fn context_dependencies(
         if !trusted_policy_chain && !engine.can_read_document(seat_id, &doc) {
             continue;
         }
-        let tokens = context_document_tokens(&doc);
-        if tokens <= budget.saturating_sub(result.used_tokens) {
-            result.used_tokens += tokens;
-            result.included.insert(doc.document_id.clone());
-            result.docs.push(context_document_block(&doc));
-        } else {
-            // Only readable IDs may appear in omission diagnostics.
-            result.omitted.push(doc.document_id.clone());
-        }
-        // A large parent need not exclude a small, useful child.
+        // Every readable dependency is collected whole — a budget overflow is
+        // resolved by the compression passes in build_context, never by
+        // dropping blocks.
+        result.used_tokens += context_document_tokens(&doc);
+        result.included.insert(doc.document_id.clone());
+        result.docs.push(context_document_block(&doc));
         result.traversal_limited |= enqueue(&doc.auto_load, trusted_policy_chain, &mut queue);
     }
     result
@@ -2637,12 +2631,11 @@ async fn build_context(
         );
     }
     // Context assembly policy (user-approved):
-    // 1. Documents are NEVER truncated — every included document is
-    //    put in whole. No char-budget truncation, ever.
-    // 2. If the seat's context limit is exceeded, COMPRESSION kicks
-    //    in by dropping whole low-priority blocks (profiles first, then
-    //    base docs from the least important), keeping the active
-    //    document and focuses.
+    // 1. Documents are NEVER truncated and blocks are NEVER dropped — every
+    //    collected block stays in the context.
+    // 2. If the seat's context limit is exceeded, COMPRESSION kicks in: the
+    //    reasoning LLM shrinks whole blocks to key facts, least important
+    //    first, until the budget fits.
     // 3. The model is warned about the compression in the reply.
     let seat_limit = engine.context_limit_for(seat_id).await.map_err(json_err)?;
     let limit_tokens = effective_context_token_limit(context_token_limit, seat_limit);
@@ -2675,23 +2668,11 @@ async fn build_context(
         }
     }
     let dependencies = if let Some(active) = &active {
-        Some(
-            context_dependencies(
-                engine,
-                seat_id,
-                active,
-                limit_tokens.saturating_sub(used_tokens),
-            )
-            .await,
-        )
+        Some(context_dependencies(engine, seat_id, active).await)
     } else {
         None
     };
     let traversal_limited = dependencies.as_ref().is_some_and(|d| d.traversal_limited);
-    let mut omitted = dependencies
-        .as_ref()
-        .map(|d| d.omitted.clone())
-        .unwrap_or_default();
     used_tokens += dependencies.as_ref().map_or(0, |d| d.used_tokens);
     // Profiles close the context, the seat profile — the analog of soul.md — last.
     let mut profile_blocks: Vec<Value> = Vec::new();
@@ -2740,106 +2721,116 @@ async fn build_context(
         }
     }
 
-    // Compression: drop whole blocks by priority until the TOKEN budget
-    // fits — one by one, starting from the least important so the behavior
-    // rules and the manifest stay in context even under a tight limit.
+    // The budget overflow is resolved by COMPRESSION, never by dropping whole
+    // blocks and never by truncating by hand: every collected block stays in
+    // the context and loses only detail. summarize_text takes the size in
+    // characters.
     let overflow = |used_tokens: usize| -> bool { used_tokens > limit_tokens };
-    let mut drop_while_overflow =
-        |blocks: &mut Vec<Value>, from_front: bool, omitted: &mut Vec<String>| {
-            while overflow(used_tokens) {
-                let dropped = if from_front && !blocks.is_empty() {
-                    Some(blocks.remove(0))
-                } else {
-                    blocks.pop()
-                };
-                match dropped {
-                    Some(b) => {
-                        used_tokens = used_tokens.saturating_sub(
-                            b["content"]
-                                .as_str()
-                                .map(|s| to_tokens(s.chars().count()))
-                                .unwrap_or(0),
-                        );
-                        omitted.push(b["id"].as_str().unwrap_or("block").to_string());
-                    }
-                    None => break,
-                }
-            }
-        };
-    // Drop priority: user profile → seat profile → closing documents (best practices,
-    // methodology) → opening documents (behavior rules; the manifest survives longest).
-    // Profiles are laid out in drop order, so they go from the front.
-    drop_while_overflow(&mut profile_blocks, true, &mut omitted);
-    drop_while_overflow(&mut base_tail_blocks, false, &mut omitted);
-    drop_while_overflow(&mut base_head_blocks, false, &mut omitted);
-    let compressed = !omitted.is_empty() || traversal_limited;
 
     // Inverted layout, as in the Python legacy: the most general concepts open the
     // context, the task specifics follow, the general rules close the details, and
     // the seat profile ends the context. A model keeps the edges of its window
     // better than the middle, so both edges carry the general frame.
     docs.extend(base_head_blocks);
+    let head_len = docs.len();
+    let mut pushed_active = false;
+    let mut pushed_focus = false;
     if let Some(b) = active_block {
         docs.push(b);
+        pushed_active = true;
     }
+    let mut focus_idx = 0usize;
     if let Some(b) = focus_block {
+        focus_idx = docs.len();
         docs.push(b);
+        pushed_focus = true;
     }
+    let deps_start = docs.len();
     if let Some(dependencies) = dependencies {
         docs.extend(dependencies.docs);
     }
+    let deps_end = docs.len();
+    let tail_start = docs.len();
     docs.extend(base_tail_blocks);
+    let profiles_start = docs.len();
     docs.extend(profile_blocks);
 
-    // Step 2 — intelligent compression of the REMAINING documents
-    // via the reasoning LLM, ONLY when the budget still does not fit
-    // after dropping blocks. Documents are never truncated by hand;
-    // a failed LLM call leaves them whole.
+    // Compression order, least important first: the user profile, the seat
+    // profile, the closing documents (best practices, then methodology), the
+    // dependencies farthest from the anchor, the focus counter, the active
+    // document, the behavior rules — the manifest compresses last of all. The
+    // general frame of the layout therefore survives the longest.
+    let active_idx = head_len;
+    let mut priority: Vec<usize> = Vec::with_capacity(docs.len());
+    priority.extend(profiles_start..docs.len());
+    priority.extend((tail_start..profiles_start).rev());
+    priority.extend((deps_start..deps_end).rev());
+    if pushed_focus {
+        priority.push(focus_idx);
+    }
+    if pushed_active {
+        priority.push(active_idx);
+    }
+    priority.extend((0..head_len).rev());
+
+    // Passes with a shrinking per-block target (limit/2, then limit/4, then
+    // limit/8) so a context of many large blocks still converges. A failed
+    // LLM call leaves the block whole; nothing is ever dropped.
     let mut llm_compressed: Vec<String> = Vec::new();
     if overflow(used_tokens) && !docs.is_empty() {
-        // Compress from the least important end. Only the active document, the
-        // focuses and the dependencies are left by now: the dependencies go in
-        // reverse order, the active document last.
-        // summarize_text takes the size in characters — convert.
-        let budget = ((limit_tokens / 2).max(100)) * slc_core::CHARS_PER_TOKEN;
-        for b in docs.iter_mut().rev() {
+        for share in [2usize, 4, 8] {
             if !overflow(used_tokens) {
                 break;
             }
-            let Some(content) = b["content"].as_str() else {
-                continue;
-            };
-            if content.chars().count() <= budget {
-                continue;
-            }
-            if let Ok(summary) = engine.summarize_text_for(seat_id, content, budget).await {
-                let summary_chars = summary.chars().count();
-                if summary_chars < content.chars().count() {
-                    used_tokens = used_tokens.saturating_sub(to_tokens(content.chars().count()))
-                        + to_tokens(summary_chars);
-                    b["content"] = json!(summary);
-                    b["llm_compressed"] = json!(true);
-                    llm_compressed.push(b["id"].as_str().unwrap_or("?").to_string());
+            let target_chars = ((limit_tokens / share).max(100)) * slc_core::CHARS_PER_TOKEN;
+            for &i in &priority {
+                if !overflow(used_tokens) {
+                    break;
+                }
+                let Some(content) = docs[i]["content"].as_str() else {
+                    continue;
+                };
+                if content.chars().count() <= target_chars {
+                    continue;
+                }
+                if let Ok(summary) = engine.summarize_text_for(seat_id, content, target_chars).await
+                {
+                    let summary_chars = summary.chars().count();
+                    if !summary.is_empty() && summary_chars < content.chars().count() {
+                        used_tokens = used_tokens
+                            .saturating_sub(to_tokens(content.chars().count()))
+                            + to_tokens(summary_chars);
+                        docs[i]["content"] = json!(summary);
+                        docs[i]["llm_compressed"] = json!(true);
+                        let id = docs[i]["id"].as_str().unwrap_or("?").to_string();
+                        if !llm_compressed.contains(&id) {
+                            llm_compressed.push(id);
+                        }
+                    }
                 }
             }
         }
     }
+    let still_over = overflow(used_tokens);
+    let compressed = traversal_limited || !llm_compressed.is_empty() || still_over;
 
     // Warn the model about the compression (never silent).
-    let warning = if compressed || !llm_compressed.is_empty() {
+    let warning = if compressed {
         let mut parts = Vec::new();
         if traversal_limited {
             parts.push(format!(
                 "auto_load traversal limited to {CONTEXT_AUTO_LOAD_LINK_LIMIT} links"
             ));
         }
-        if !omitted.is_empty() {
-            parts.push(format!("whole blocks omitted: {}", omitted.join(", ")));
-        }
         if !llm_compressed.is_empty() {
             parts.push(format!(
                 "documents summarized by the LLM: {}",
                 llm_compressed.join(", ")
+            ));
+        }
+        if still_over {
+            parts.push(format!(
+                "the {limit_tokens}-token budget is still exceeded — the context goes out whole (compression unavailable or insufficient)"
             ));
         }
         Some(format!(
@@ -2856,7 +2847,6 @@ async fn build_context(
             "type": "context_updated", "seat_id": seat_id,
             "compressed": compressed, "used_tokens": used_tokens,
             "limit_tokens": limit_tokens,
-            "omitted": omitted,
             "saved": save_info.as_ref().and_then(|v| v.get("document_id")).cloned(),
         }));
     }
@@ -6151,21 +6141,25 @@ mod seat_filter_tests {
     }
 
     #[tokio::test]
-    async fn context_auto_load_budget_omits_whole_docs_but_keeps_active_and_small_children() {
+    async fn context_auto_load_compresses_large_docs_but_keeps_small_children() {
         let engine = context_test_engine().await;
         let active = context_test_doc(&engine, "anchor", "active", None, &["large"]).await;
         context_test_doc(&engine, "large", &"large".repeat(500), None, &["small"]).await;
         let small = context_test_doc(&engine, "small", "useful", None, &[]).await;
         engine.document_activate("reader", "anchor").await.unwrap();
-        let limit = context_document_tokens(&active) + context_document_tokens(&small);
+        // Far under the collected size: the large dependency must be compressed,
+        // not omitted — nothing is ever dropped.
+        let limit = context_document_tokens(&active) + context_document_tokens(&small) + 1;
         let context = test_context(&engine, limit, "", false).await;
-        assert_eq!(context_ids(&context), ["anchor", "small"]);
-        assert_eq!(context["used_tokens"], limit);
+        assert_eq!(context_ids(&context), ["anchor", "large", "small"]);
+        let large = &context["docs"][1];
+        assert_eq!(large["llm_compressed"], true);
+        assert!(large["content"].as_str().unwrap().contains("Сожми следующий текст"));
+        assert_eq!(context["docs"][2]["content"], small.content);
         assert_eq!(context["compressed"], true);
-        assert!(context["warning"].as_str().unwrap().contains("large"));
-        let tiny = test_context(&engine, 1, "", false).await;
-        assert_eq!(context_ids(&tiny), ["anchor"]);
-        assert_eq!(tiny["docs"][0]["content"], active.content);
+        let warning = context["warning"].as_str().unwrap();
+        assert!(warning.contains("documents summarized by the LLM: large"), "{warning}");
+        assert!(warning.contains("still exceeded"), "{warning}");
     }
 
     #[tokio::test]
@@ -6184,27 +6178,27 @@ mod seat_filter_tests {
                 })
                 .collect();
             active.auto_load.push("beyond_limit".into());
-            let deps = context_dependencies(&engine, "reader", &active, 10000).await;
+            let deps = context_dependencies(&engine, "reader", &active).await;
             assert!(deps.traversal_limited);
             assert!(deps.docs.is_empty());
-            assert!(deps.omitted.is_empty());
         }
     }
 
     /// A seat with every kind of block: the four core documents, an anchor with
-    /// one dependency, a focus item, and both profiles.
+    /// one dependency, a focus item, and both profiles. The block bodies are
+    /// large enough that a tight budget must actually compress them.
     async fn context_layout_engine() -> (SlcEngine, Document, Document) {
         let engine = context_test_engine().await;
         for (id, body) in [
-            ("core_slc_manifest", "system in general"),
-            ("core_ai_behavior", "behavior rules"),
-            ("core_methodology", "methodology"),
-            ("core_slc_best_practice", "best practices"),
+            ("core_slc_manifest", &"system in general ".repeat(28)),
+            ("core_ai_behavior", &"behavior rules ".repeat(40)),
+            ("core_methodology", &"methodology ".repeat(50)),
+            ("core_slc_best_practice", &"best practices ".repeat(50)),
         ] {
             context_test_doc(&engine, id, body, None, &[]).await;
         }
         let anchor = context_test_doc(&engine, "anchor", "active", None, &["dep"]).await;
-        let dep = context_test_doc(&engine, "dep", "detail", None, &[]).await;
+        let dep = context_test_doc(&engine, "dep", &"detail ".repeat(30), None, &[]).await;
         engine
             .document_activate("reader", "anchor")
             .await
@@ -6214,11 +6208,11 @@ mod seat_filter_tests {
             .await
             .unwrap();
         engine
-            .upsert_user_profile("reader", "about the user")
+            .upsert_user_profile("reader", &"about the user ".repeat(40))
             .await
             .unwrap();
         engine
-            .upsert_seat_profile("reader", "about the seat", None)
+            .upsert_seat_profile("reader", &"about the seat ".repeat(45), None)
             .await
             .unwrap();
         (engine, anchor, dep)
@@ -6251,39 +6245,64 @@ mod seat_filter_tests {
     }
 
     #[tokio::test]
-    async fn context_overflow_drops_profiles_then_closing_then_opening_documents() {
-        let (engine, anchor, dep) = context_layout_engine().await;
-        let tokens = |chars: usize| chars.div_ceil(slc_core::CHARS_PER_TOKEN);
-        let manifest = tokens("system in general".len());
-        let behavior = tokens("behavior rules".len());
-        let task = context_document_tokens(&anchor) + tokens(32) + context_document_tokens(&dep);
+    async fn context_overflow_compresses_instead_of_dropping() {
+        let (engine, _anchor, _dep) = context_layout_engine().await;
+        // Fits the opening documents and the task; the closing documents and
+        // the profiles overflow the budget.
+        let context = test_context(&engine, 700, "", true).await;
 
-        // Room for the opening documents and the task, nothing else.
-        let context = test_context(&engine, manifest + behavior + task, "", true).await;
-        assert_eq!(context_ids(&context), ["core_slc_manifest", "core_ai_behavior", "anchor", "active_focuses", "dep"]);
+        // Nothing is dropped: the block list equals the uncompressed layout.
+        assert_eq!(
+            context_ids(&context),
+            [
+                "core_slc_manifest",
+                "core_ai_behavior",
+                "anchor",
+                "active_focuses",
+                "dep",
+                "core_methodology",
+                "core_slc_best_practice",
+                "user_profile",
+                "seat_profile:reader",
+            ]
+        );
+        // Least important first: profiles and the closing documents are
+        // summarized; the budget fits before the walk reaches the behavior
+        // rules, so the manifest, the behavior rules and the active document
+        // stay whole.
+        assert_eq!(context["docs"][0]["content"].as_str().unwrap().starts_with("system in general"), true);
+        assert_eq!(context["docs"][2]["content"], "active");
+        assert!(context["docs"][1]["llm_compressed"].is_null());
+        let compressed_ids: Vec<&str> = context["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["llm_compressed"] == true)
+            .map(|d| d["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            compressed_ids,
+            ["core_methodology", "core_slc_best_practice", "user_profile", "seat_profile:reader"]
+        );
         assert_eq!(context["compressed"], true);
         let warning = context["warning"].as_str().unwrap();
-        assert!(
-            warning.contains(
-                "whole blocks omitted: user_profile, seat_profile:reader, core_slc_best_practice, core_methodology."
-            ),
-            "{warning}"
-        );
+        assert!(warning.contains("documents summarized by the LLM"), "{warning}");
+        assert!(!warning.contains("still exceeded"), "{warning}");
+        assert!(context["used_tokens"].as_u64().unwrap() <= 700);
+    }
 
-        // Tighter: the behavior rules go too, the manifest survives longest.
-        let context = test_context(&engine, manifest + task, "", true).await;
-        assert_eq!(context_ids(&context), ["core_slc_manifest", "anchor", "active_focuses", "dep"]);
+    #[tokio::test]
+    async fn context_still_over_budget_goes_out_whole_with_warning() {
+        let (engine, _anchor, _dep) = context_layout_engine().await;
+        // A one-token budget: compression shrinks the blocks to their key
+        // facts, but the total still exceeds the limit — the context goes out
+        // whole (every block present) with an explicit warning, nothing dropped.
+        let context = test_context(&engine, 1, "", true).await;
+        assert_eq!(context_ids(&context).len(), 9);
+        assert_eq!(context["compressed"], true);
         let warning = context["warning"].as_str().unwrap();
-        assert!(
-            warning.contains(
-                "whole blocks omitted: user_profile, seat_profile:reader, core_slc_best_practice, core_methodology, core_ai_behavior."
-            ),
-            "{warning}"
-        );
-
-        // Without base documents only the profiles give way.
-        let context = test_context(&engine, task, "", false).await;
-        assert_eq!(context_ids(&context), ["anchor", "active_focuses", "dep"]);
+        assert!(warning.contains("documents summarized by the LLM"), "{warning}");
+        assert!(warning.contains("still exceeded"), "{warning}");
     }
 
     #[tokio::test]
