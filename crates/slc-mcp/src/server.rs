@@ -2775,16 +2775,22 @@ async fn build_context(
 
     // Passes with a shrinking per-block target (limit/2, then limit/4, then
     // limit/8) so a context of many large blocks still converges. A failed
-    // LLM call leaves the block whole; nothing is ever dropped.
+    // LLM call leaves the block whole; nothing is ever dropped. Every LLM
+    // call is bounded by the client's own timeout, and the stage as a whole
+    // is bounded below, so update_context stays responsive even when the
+    // LLM backend is dead (a forwarder to a down host accepts TCP and then
+    // stalls — each call would otherwise burn its full timeout).
+    let compression_deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(90);
     let mut llm_compressed: Vec<String> = Vec::new();
     if overflow(used_tokens) && !docs.is_empty() {
         for share in [2usize, 4, 8] {
-            if !overflow(used_tokens) {
+            if !overflow(used_tokens) || tokio::time::Instant::now() >= compression_deadline {
                 break;
             }
             let target_chars = ((limit_tokens / share).max(100)) * slc_core::CHARS_PER_TOKEN;
             for &i in &priority {
-                if !overflow(used_tokens) {
+                if !overflow(used_tokens) || tokio::time::Instant::now() >= compression_deadline {
                     break;
                 }
                 let Some(content) = docs[i]["content"].as_str() else {
