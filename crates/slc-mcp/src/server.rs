@@ -2640,8 +2640,9 @@ async fn build_context(
     // 1. Documents are NEVER truncated — every included document is
     //    put in whole. No char-budget truncation, ever.
     // 2. If the seat's context limit is exceeded, COMPRESSION kicks
-    //    in by dropping whole low-priority blocks (base docs first,
-    //    then profiles), keeping the active document and focuses.
+    //    in by dropping whole low-priority blocks (profiles first, then
+    //    base docs from the least important), keeping the active
+    //    document and focuses.
     // 3. The model is warned about the compression in the reply.
     let seat_limit = engine.context_limit_for(seat_id).await.map_err(json_err)?;
     let limit_tokens = effective_context_token_limit(context_token_limit, seat_limit);
@@ -2692,66 +2693,92 @@ async fn build_context(
         .map(|d| d.omitted.clone())
         .unwrap_or_default();
     used_tokens += dependencies.as_ref().map_or(0, |d| d.used_tokens);
+    // Profiles close the context, the seat profile — the analog of soul.md — last.
     let mut profile_blocks: Vec<Value> = Vec::new();
-    if let Ok(Some((content, _))) = engine.get_seat_profile(seat_id).await {
-        used_tokens += to_tokens(content.chars().count());
-        profile_blocks.push(json!({"id": format!("seat_profile:{seat_id}"), "type": "seat_profile", "content": content}));
-    }
     if let Ok(Some(content)) = engine.get_user_profile(seat_id).await {
         used_tokens += to_tokens(content.chars().count());
         profile_blocks
             .push(json!({"id": "user_profile", "type": "user_profile", "content": content}));
     }
-    let mut base_blocks: Vec<Value> = Vec::new();
+    if let Ok(Some((content, _))) = engine.get_seat_profile(seat_id).await {
+        used_tokens += to_tokens(content.chars().count());
+        profile_blocks.push(json!({"id": format!("seat_profile:{seat_id}"), "type": "seat_profile", "content": content}));
+    }
+    // The core documents split by role in the layout: the opening ones state the
+    // system in general, the closing ones are the general rules that follow the details.
+    let mut base_head_blocks: Vec<Value> = Vec::new();
+    let mut base_tail_blocks: Vec<Value> = Vec::new();
     if include_base {
-        // All core documents (manifest, behavior rules, methodology, best practices).
-        for base in [
-            "core_slc_manifest",
-            "core_ai_behavior",
-            "core_methodology",
-            "core_slc_best_practice",
+        for (ids, blocks) in [
+            (
+                [
+                    "core_slc_manifest",
+                    "core_ai_behavior",
+                ],
+                &mut base_head_blocks,
+            ),
+            (
+                ["core_methodology", "core_slc_best_practice"],
+                &mut base_tail_blocks,
+            ),
         ] {
-            if dependencies
-                .as_ref()
-                .is_some_and(|d| d.included.contains(base))
-            {
-                continue;
-            }
-            if let Ok(Some(d)) = engine.get_document(base).await {
-                if !engine.can_read_document(seat_id, &d) {
+            for base in ids {
+                if dependencies
+                    .as_ref()
+                    .is_some_and(|d| d.included.contains(base))
+                {
                     continue;
                 }
-                used_tokens += to_tokens(d.content.chars().count());
-                base_blocks.push(json!({"id": base, "type": "base", "content": d.content}));
+                if let Ok(Some(d)) = engine.get_document(base).await {
+                    if !engine.can_read_document(seat_id, &d) {
+                        continue;
+                    }
+                    used_tokens += to_tokens(d.content.chars().count());
+                    blocks.push(json!({"id": base, "type": "base", "content": d.content}));
+                }
             }
         }
     }
 
     // Compression: drop whole blocks by priority until the TOKEN budget
-    // fits — one by one, starting from the least important (last) so the
-    // manifest and standards stay in context even under a tight limit.
+    // fits — one by one, starting from the least important so the behavior
+    // rules and the manifest stay in context even under a tight limit.
     let overflow = |used_tokens: usize| -> bool { used_tokens > limit_tokens };
-    let mut drop_while_overflow = |blocks: &mut Vec<Value>, omitted: &mut Vec<String>| {
-        while overflow(used_tokens) {
-            match blocks.pop() {
-                Some(b) => {
-                    used_tokens = used_tokens.saturating_sub(
-                        b["content"]
-                            .as_str()
-                            .map(|s| to_tokens(s.chars().count()))
-                            .unwrap_or(0),
-                    );
-                    omitted.push(b["id"].as_str().unwrap_or("block").to_string());
+    let mut drop_while_overflow =
+        |blocks: &mut Vec<Value>, from_front: bool, omitted: &mut Vec<String>| {
+            while overflow(used_tokens) {
+                let dropped = if from_front && !blocks.is_empty() {
+                    Some(blocks.remove(0))
+                } else {
+                    blocks.pop()
+                };
+                match dropped {
+                    Some(b) => {
+                        used_tokens = used_tokens.saturating_sub(
+                            b["content"]
+                                .as_str()
+                                .map(|s| to_tokens(s.chars().count()))
+                                .unwrap_or(0),
+                        );
+                        omitted.push(b["id"].as_str().unwrap_or("block").to_string());
+                    }
+                    None => break,
                 }
-                None => break,
             }
-        }
-    };
-    // Drop priority: profiles → base documents (from the least important).
-    drop_while_overflow(&mut profile_blocks, &mut omitted);
-    drop_while_overflow(&mut base_blocks, &mut omitted);
+        };
+    // Drop priority: user profile → seat profile → closing documents (best practices,
+    // methodology) → opening documents (behavior rules; the manifest survives longest).
+    // Profiles are laid out in drop order, so they go from the front.
+    drop_while_overflow(&mut profile_blocks, true, &mut omitted);
+    drop_while_overflow(&mut base_tail_blocks, false, &mut omitted);
+    drop_while_overflow(&mut base_head_blocks, false, &mut omitted);
     let compressed = !omitted.is_empty() || traversal_limited;
 
+    // Inverted layout, as in the Python legacy: the most general concepts open the
+    // context, the task specifics follow, the general rules close the details, and
+    // the seat profile ends the context. A model keeps the edges of its window
+    // better than the middle, so both edges carry the general frame.
+    docs.extend(base_head_blocks);
     if let Some(b) = active_block {
         docs.push(b);
     }
@@ -2761,8 +2788,8 @@ async fn build_context(
     if let Some(dependencies) = dependencies {
         docs.extend(dependencies.docs);
     }
+    docs.extend(base_tail_blocks);
     docs.extend(profile_blocks);
-    docs.extend(base_blocks);
 
     // Step 2 — intelligent compression of the REMAINING documents
     // via the reasoning LLM, ONLY when the budget still does not fit
@@ -2770,7 +2797,9 @@ async fn build_context(
     // a failed LLM call leaves them whole.
     let mut llm_compressed: Vec<String> = Vec::new();
     if overflow(used_tokens) && !docs.is_empty() {
-        // Compress from the least important end (profiles → active).
+        // Compress from the least important end. Only the active document, the
+        // focuses and the dependencies are left by now: the dependencies go in
+        // reverse order, the active document last.
         // summarize_text takes the size in characters — convert.
         let budget = ((limit_tokens / 2).max(100)) * slc_core::CHARS_PER_TOKEN;
         for b in docs.iter_mut().rev() {
@@ -6160,6 +6189,101 @@ mod seat_filter_tests {
             assert!(deps.docs.is_empty());
             assert!(deps.omitted.is_empty());
         }
+    }
+
+    /// A seat with every kind of block: the four core documents, an anchor with
+    /// one dependency, a focus item, and both profiles.
+    async fn context_layout_engine() -> (SlcEngine, Document, Document) {
+        let engine = context_test_engine().await;
+        for (id, body) in [
+            ("core_slc_manifest", "system in general"),
+            ("core_ai_behavior", "behavior rules"),
+            ("core_methodology", "methodology"),
+            ("core_slc_best_practice", "best practices"),
+        ] {
+            context_test_doc(&engine, id, body, None, &[]).await;
+        }
+        let anchor = context_test_doc(&engine, "anchor", "active", None, &["dep"]).await;
+        let dep = context_test_doc(&engine, "dep", "detail", None, &[]).await;
+        engine
+            .document_activate("reader", "anchor")
+            .await
+            .unwrap();
+        engine
+            .focus_add("reader", "current priority", "", 5, &[], Some("shared"))
+            .await
+            .unwrap();
+        engine
+            .upsert_user_profile("reader", "about the user")
+            .await
+            .unwrap();
+        engine
+            .upsert_seat_profile("reader", "about the seat", None)
+            .await
+            .unwrap();
+        (engine, anchor, dep)
+    }
+
+    #[tokio::test]
+    async fn context_opens_general_then_details_then_general_and_ends_with_the_seat_profile() {
+        let (engine, _, _) = context_layout_engine().await;
+        let context = test_context(&engine, 1_000_000, "", true).await;
+        assert_eq!(
+            context_ids(&context),
+            [
+                "core_slc_manifest",
+                "core_ai_behavior",
+                "anchor",
+                "active_focuses",
+                "dep",
+                "core_methodology",
+                "core_slc_best_practice",
+                "user_profile",
+                "seat_profile:reader",
+            ]
+        );
+        assert_eq!(context["compressed"], false);
+        let without_base = test_context(&engine, 1_000_000, "", false).await;
+        assert_eq!(
+            context_ids(&without_base),
+            ["anchor", "active_focuses", "dep", "user_profile", "seat_profile:reader"]
+        );
+    }
+
+    #[tokio::test]
+    async fn context_overflow_drops_profiles_then_closing_then_opening_documents() {
+        let (engine, anchor, dep) = context_layout_engine().await;
+        let tokens = |chars: usize| chars.div_ceil(slc_core::CHARS_PER_TOKEN);
+        let manifest = tokens("system in general".len());
+        let behavior = tokens("behavior rules".len());
+        let task = context_document_tokens(&anchor) + tokens(32) + context_document_tokens(&dep);
+
+        // Room for the opening documents and the task, nothing else.
+        let context = test_context(&engine, manifest + behavior + task, "", true).await;
+        assert_eq!(context_ids(&context), ["core_slc_manifest", "core_ai_behavior", "anchor", "active_focuses", "dep"]);
+        assert_eq!(context["compressed"], true);
+        let warning = context["warning"].as_str().unwrap();
+        assert!(
+            warning.contains(
+                "whole blocks omitted: user_profile, seat_profile:reader, core_slc_best_practice, core_methodology."
+            ),
+            "{warning}"
+        );
+
+        // Tighter: the behavior rules go too, the manifest survives longest.
+        let context = test_context(&engine, manifest + task, "", true).await;
+        assert_eq!(context_ids(&context), ["core_slc_manifest", "anchor", "active_focuses", "dep"]);
+        let warning = context["warning"].as_str().unwrap();
+        assert!(
+            warning.contains(
+                "whole blocks omitted: user_profile, seat_profile:reader, core_slc_best_practice, core_methodology, core_ai_behavior."
+            ),
+            "{warning}"
+        );
+
+        // Without base documents only the profiles give way.
+        let context = test_context(&engine, task, "", false).await;
+        assert_eq!(context_ids(&context), ["anchor", "active_focuses", "dep"]);
     }
 
     #[tokio::test]

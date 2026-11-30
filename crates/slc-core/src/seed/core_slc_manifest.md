@@ -13,18 +13,24 @@ Three-tier memory: episodic (diary L1→L4), factual (KB), semantic (embeddings)
 
 ## Context Model
 
-Context is assembled from blocks by priority (highest → lowest):
-1. **Active document** — task/document the agent works on. NEVER dropped.
-2. **Focus items** — user's current priorities. NEVER dropped.
-3. **Profiles** — seat profile + user profile. Dropped when budget exceeded.
-4. **Core documents** — system knowledge. Dropped LAST (least important
-   first; the manifest survives longest) when the budget still overflows.
+Context is laid out inverted, so the general frame sits on both edges of the
+window, where a model keeps it best:
+1. **Opening core documents** — manifest + behavior rules: the system in general.
+2. **Active document** — the task the agent works on, then the count of the
+   user's current priorities, then the `auto_load` dependencies: the specifics.
+   NEVER dropped.
+3. **Closing core documents** — methodology + best practices: general rules
+   after the details.
+4. **Profiles** — user profile, then the seat profile (the analog of soul.md)
+   closing the context.
 
 Compression on budget overflow:
 - Documents are NEVER truncated — only dropped whole or LLM-summarized.
 - Overflow = the seat's TOKEN budget is exceeded.
-- Profiles drop first, then core docs one by one from the least important.
-- If still over — LLM summarization of remaining docs.
+- Profiles drop first (user, then seat), then the closing core docs, then the
+  opening ones (behavior rules; the manifest survives longest).
+- If still over — LLM summarization of the remaining dependencies and the
+  active document.
 - Response includes `compressed: true` + `warning`.
 
 Budget: `X-SLC-Context-Token-Limit` per connection, `/limit N` per seat, or

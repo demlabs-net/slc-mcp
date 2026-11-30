@@ -56,10 +56,14 @@ serialized through the engine.
   it is raw material for reflection.
 - **Focuses** are what the agent is concentrating on (with priorities and
   dependencies); **reminders** schedule one-shot or periodic callbacks.
-- **Seat context** is assembled by `update_context`: the active document,
-  base knowledge, profiles, and focuses, trimmed to the token budget by
-  dropping low-priority blocks first and, when needed, LLM-compressing the
-  rest — never by truncating documents by hand.
+- **Seat context** is assembled by `update_context` in an inverted layout:
+  the opening core documents (manifest, behavior rules), the active document
+  with the focus count and its `auto_load` dependencies, the closing core
+  documents (methodology, best practices), then the user and seat profiles.
+  The general frame thus sits on both edges of the window. It is trimmed to
+  the token budget by dropping low-priority blocks first (profiles, then the
+  closing and the opening core documents) and, when needed, LLM-compressing
+  the rest — never by truncating documents by hand.
 
 ---
 
