@@ -3977,7 +3977,7 @@ async fn call_tool(
                 .await
                 .map_err(json_err)?;
             // The body changed — re-embed for semantic search.
-            let _ = engine.reembed_document(task_id).await;
+            engine.spawn_reembed(task_id);
             json!({"success": true, "task_id": task_id, "name": updated.name, "message": "Task updated"})
         }
         "delete_task" => {
@@ -4196,7 +4196,7 @@ async fn call_tool(
                 .map_err(json_err)?
             {
                 Some(_) => {
-                    let _ = engine.reembed_document(project_id).await;
+                    engine.spawn_reembed(project_id);
                     json!({"success": true, "project_id": project_id, "message": "Project updated"})
                 }
                 None => {
@@ -4615,7 +4615,7 @@ async fn call_tool(
             doc.updated_at = chrono::Utc::now();
             doc.version += 1;
             engine.store().kb_replace(&doc).await.map_err(json_err)?;
-            let _ = engine.reembed_document(id).await;
+            engine.spawn_reembed(id);
             json!({"success": true, "document_id": id})
         }
         "delete_document" => {

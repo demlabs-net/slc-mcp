@@ -694,11 +694,38 @@ impl SlcEngine {
         }
     }
 
+    /// Re-embed off the request path. The update handlers must not wait for
+    /// the embedding provider: a dead backend (a forwarder to a down host
+    /// accepts TCP and then stalls for its full connect timeout) would hold
+    /// every task/project/document update for ~30 s while the write itself
+    /// has already landed. Detached with cheap Arc handles, so it never
+    /// blocks the engine borrow; the caller may await the handle in tests.
+    pub fn spawn_reembed(&self, document_id: impl Into<String>) -> tokio::task::JoinHandle<()> {
+        let store = self.store.clone();
+        let llm = self.llm.clone();
+        let document_id = document_id.into();
+        tokio::spawn(async move {
+            if let Ok(Some(doc)) = store.kb_get(&document_id).await {
+                Self::embed_document_with(&store, &llm, &doc).await;
+            }
+        })
+    }
+
     /// Embed one document for semantic search (chunk_total = 1; long docs
     /// are truncated by the model's max length). Best-effort by design.
     async fn embed_document(&self, doc: &Document) {
-        let Ok(emb) = self
-            .llm
+        Self::embed_document_with(&self.store, &self.llm, doc).await;
+    }
+
+    /// The body of [`SlcEngine::embed_document`] as a free function over cheap
+    /// handles, so the detached [`SlcEngine::spawn_reembed`] task needs no engine
+    /// borrow or clone.
+    async fn embed_document_with(
+        store: &std::sync::Arc<dyn StorageBackend>,
+        llm: &std::sync::Arc<dyn LlmClient>,
+        doc: &Document,
+    ) {
+        let Ok(emb) = llm
             .generate_embedding_kind(&doc.content, crate::llm::EmbeddingKind::Passage)
             .await
         else {
@@ -713,14 +740,14 @@ impl SlcEngine {
             chunk_index: 0,
             chunk_total: 1,
             embedding: emb.clone(),
-            embedding_model: self.llm.embedding_model_name(),
+            embedding_model: llm.embedding_model_name(),
             embedding_dimension: emb.len(),
             generated_at: chrono::Utc::now(),
             scope,
             seat_id,
         };
-        let _ = self.store.delete_embeddings(&doc.document_id).await;
-        let _ = self.store.insert_embeddings(&[rec]).await;
+        let _ = store.delete_embeddings(&doc.document_id).await;
+        let _ = store.insert_embeddings(&[rec]).await;
     }
 
     /// Rebuild embeddings of all documents (or of one seat) with the current
